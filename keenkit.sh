@@ -107,8 +107,8 @@ print_models_with_highlight() {
     local model_lower=$(echo "$model" | tr '[:upper:]' '[:lower:]')
     local current_lower=$(echo "$current_model" | tr '[:upper:]' '[:lower:]')
     
-    if [[ "$model_lower" == *"$current_lower"* ]] || \
-       [[ "$current_lower" == *"$model_lower"* ]]; then
+    if [ "$model_lower" == *"$current_lower"* ] || \
+       [ "$current_lower" == *"$model_lower"* ]; then
       printf "${CYAN}%d. %s${NC}\n" "$i" "$model"
     else
       printf "%d. %s\n" "$i" "$model"
@@ -166,7 +166,7 @@ get_mws_members() {
     return
   fi
 
-  if [ -z "$mws_json" ] || [[ "$mws_json" != \[* ]]; then
+  if [ -z "$mws_json" ] || [ "$mws_json" != \[* ]; then
     return
   fi
   
@@ -974,7 +974,7 @@ update_firmware_block_legacy() {
   local firmware="$1"
   local use_mount="$2"
   backup_config
-  if [ "$use_mount" = true ] || [[ "$firmware" == *"$STORAGE_DIR"* ]]; then
+  if [ "$use_mount" = true ] || [ "$firmware" == *"$STORAGE_DIR"* ]; then
     mountFS
   fi
 
@@ -993,7 +993,7 @@ update_firmware_block_legacy() {
     fi
   done
 
-  if [ "$use_mount" = true ] || [[ "$firmware" == *"$STORAGE_DIR"* ]]; then
+  if [ "$use_mount" = true ] || [ "$firmware" == *"$STORAGE_DIR"* ]; then
     umountFS
   fi
 }
@@ -1319,12 +1319,12 @@ rewrite_block() {
     item_rc1=$(echo "$item_rc1" | tr -d ' \n\r')
     case "$item_rc1" in
     y | Y)
-      if [[ "$mtdFile" == *"$STORAGE_DIR"* ]]; then
+      if [ "$mtdFile" == *"$STORAGE_DIR"* ]; then
         mountFS
       fi
       perform_dd "$mtdFile" "/dev/mtdblock$part"
       print_message "Partition successfully overwritten" "$GREEN"
-      if [[ "$mtdFile" == *"$STORAGE_DIR"* ]]; then
+      if [ "$mtdFile" == *"$STORAGE_DIR"* ]; then
         umountFS
       fi
       ;;
