@@ -1,14 +1,16 @@
 # KeenKit
 ### Multifunctional script that simplifies interaction with a router based on KeeneticOS
 
-![image](https://github.com/user-attachments/assets/205d70d2-b20c-490c-a8de-72788e3f8e16)
+<img width="738" height="614" alt="image" src="https://github.com/user-attachments/assets/bab0c71c-386c-4124-a2f9-2e7a7d5b0d3a" />
+
+
 
 # Installation
 1. Connect to the router via `SSH` by installing [Entware](https://keen-prt.github.io/wiki/helpful/entware) to the router.
 
 2. Install the script
 ```
-opkg update && opkg install curl && curl -L -s "https://raw.githubusercontent.com/emre1393/KeenKit_English/main/install.sh" > /tmp/install.sh && sh /tmp/install.sh
+opkg update && opkg install curl && curl -L -s "https://raw.githubusercontent.com/emre1393/keenkit_english/main/install.sh" > /tmp/install.sh && sh /tmp/install.sh
 ```
 Run via:
 `keenkit` or `/opt/keenkit.sh`
