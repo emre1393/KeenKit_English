@@ -31,8 +31,8 @@ print_menu() {
 
 EOF
   arch="$(get_architecture)"
-  printf "${CYAN}Model:         ${NC}%s\n" "$(get_device) ($(get_hw_id)) | $(get_fw_version) (slot: "$(get_boot_current)")"
-  printf "${CYAN}CPU:      ${NC}%s\n" "$(get_cpu_model) ($arch) | $(get_temperature)"
+  printf "${CYAN}Model:          ${NC}%s\n" "$(get_device) ($(get_hw_id)) | $(get_fw_version) (slot: "$(get_boot_current)")"
+  printf "${CYAN}CPU:            ${NC}%s\n" "$(get_cpu_model) ($arch) | $(get_temperature)"
   if get_modem_info=$(get_modem); [ -n "$get_modem_info" ]; then
     printf "${CYAN}Modem:          ${NC}%s\n" "$get_modem_info"
   fi
@@ -40,10 +40,10 @@ EOF
   printf "${CYAN}OPKG:           ${NC}%s\n" "$(get_opkg_storage)"
   printf "${CYAN}Uptime:         ${NC}%s\n" "$(get_uptime)"
   if get_repeaters_info=$(get_mws_members); [ -n "$get_repeaters_info" ]; then
-    printf "${CYAN}Repeaters:  ${NC}"
+    printf "${CYAN}Repeaters:      ${NC}"
     printf "%b\n" "$get_repeaters_info"
   fi
-  printf "${CYAN}Version:         ${NC}%s\n\n" "$SCRIPT_VERSION by ${USERNAME}"
+  printf "${CYAN}Version:        ${NC}%s\n\n" "$SCRIPT_VERSION by ${USERNAME}"
   echo "1. Update firmware from file"
   echo "2. Backup partitions"
   echo "3. Backup Entware"
