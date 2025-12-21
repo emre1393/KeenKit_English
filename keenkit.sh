@@ -48,7 +48,7 @@ EOF
   echo "2. Backup partitions"
   echo "3. Backup Entware"
   if get_host; then
-    echo "4. Rewrite partition"
+    echo "4. Replace partition"
     echo "5. OTA Update"
     echo "6. Replace service data"
   fi
