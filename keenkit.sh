@@ -6,7 +6,6 @@ RED='\033[1;31m'
 GREEN='\033[1;32m'
 CYAN='\033[0;36m'
 NC='\033[0m'
-
 USERNAME="spatiumstas"
 USER='root'
 REPO="KeenKit"
@@ -14,8 +13,9 @@ SCRIPT="keenkit.sh"
 TMP_DIR="/tmp"
 OPT_DIR="/opt"
 STORAGE_DIR="/storage"
-SCRIPT_VERSION="2.3.3"
+SCRIPT_VERSION="2.5"
 MIN_RAM_SIZE="256"
+MIN_RAM_SIZE_AARCH64="512"
 PACKAGES_LIST="python3-base python3 python3-light libpython3"
 DATE=$(date +%Y-%m-%d_%H-%M)
 
@@ -30,31 +30,40 @@ print_menu() {
  |_|\_\___|\___|_| |_|_|\_\_|\__|
 
 EOF
-  printf "${CYAN}Model:          ${NC}%s\n" "$(get_device) ($(get_hw_id)) | $(get_fw_version) (slot: "$(get_boot_current)")"
-  printf "${CYAN}CPU:            ${NC}%s\n" "$(get_cpu_model) ($(get_architecture)) | $(get_temperature)"
+  arch="$(get_architecture)"
+  printf "${CYAN}Model:         ${NC}%s\n" "$(get_device) ($(get_hw_id)) | $(get_fw_version) (slot: "$(get_boot_current)")"
+  printf "${CYAN}CPU:      ${NC}%s\n" "$(get_cpu_model) ($arch) | $(get_temperature)"
   if get_modem_info=$(get_modem); [ -n "$get_modem_info" ]; then
     printf "${CYAN}Modem:          ${NC}%s\n" "$get_modem_info"
   fi
   printf "${CYAN}RAM:            ${NC}%s\n" "$(get_ram_usage)"
   printf "${CYAN}OPKG:           ${NC}%s\n" "$(get_opkg_storage)"
   printf "${CYAN}Uptime:         ${NC}%s\n" "$(get_uptime)"
-  printf "${CYAN}Version:        ${NC}%s\n\n" "$SCRIPT_VERSION by ${USERNAME}"
+  if get_repeaters_info=$(get_mws_members); [ -n "$get_repeaters_info" ]; then
+    printf "${CYAN}Repeaters:  ${NC}"
+    printf "%b\n" "$get_repeaters_info"
+  fi
+  printf "${CYAN}Version:         ${NC}%s\n\n" "$SCRIPT_VERSION by ${USERNAME}"
   echo "1. Update firmware from file"
   echo "2. Backup partitions"
   echo "3. Backup Entware"
   if get_host; then
-    echo "4. Replace partition"
+    echo "4. Rewrite partition"
     echo "5. OTA Update"
     echo "6. Replace service data"
+  fi
+  if ! { [ "$arch" = "aarch64" ] && get_host; }; then
+    echo "7. Switch slot"
   fi
   printf "\n88. Remove used packages\n"
   echo "99. Update script"
   echo "00. Exit"
   echo ""
 }
+
 main_menu() {
   print_menu
-  read -p "Select action: " choice
+  read -p "Select an action: " choice
   echo ""
   choice=$(echo "$choice" | tr -d '\032' | tr -d '[A-Z]')
 
@@ -68,13 +77,13 @@ main_menu() {
     4) rewrite_block ;;
     5) ota_update ;;
     6) service ;;
-    7) change_country ;;
+    7) switch_boot_slot ;;
     00) exit ;;
     88) packages_delete ;;
     99) script_update "main" ;;
     999) script_update "dev" ;;
     *)
-      echo "Invalid selection. Please try again."
+      echo "Incorrect selection. Please try again.."
       sleep 1
       main_menu
       ;;
@@ -87,6 +96,27 @@ print_message() {
   local color="${2:-$NC}"
   local border=$(printf '%0.s-' $(seq 1 $((${#message} + 2))))
   printf "${color}\n+${border}+\n| ${message} |\n+${border}+\n${NC}\n"
+}
+
+print_models_with_highlight() {
+  local models="$1"
+  local current_model="$2"
+  
+  local i=1
+  while IFS= read -r model; do
+    local model_lower=$(echo "$model" | tr '[:upper:]' '[:lower:]')
+    local current_lower=$(echo "$current_model" | tr '[:upper:]' '[:lower:]')
+    
+    if [[ "$model_lower" == *"$current_lower"* ]] || \
+       [[ "$current_lower" == *"$model_lower"* ]]; then
+      printf "${CYAN}%d. %s${NC}\n" "$i" "$model"
+    else
+      printf "%d. %s\n" "$i" "$model"
+    fi
+    i=$((i + 1))
+  done <<EOF
+$models
+EOF
 }
 
 rci_request() {
@@ -106,18 +136,75 @@ get_hw_id() {
   rci_request "show/version" | grep -o '"hw_id": "[^"]*"' | cut -d'"' -f4 2>/dev/null
 }
 
-get_uptime() {
-  local uptime=$(rci_request "show/system" | grep -o '"uptime": "[0-9]*"' | cut -d'"' -f4 2>/dev/null)
+format_uptime_seconds() {
+  local uptime=$1
+  if [ -z "$uptime" ] || ! echo "$uptime" | grep -qE '^[0-9]+$'; then
+    return
+  fi
   local days=$((uptime / 86400))
   local hours=$(((uptime % 86400) / 3600))
   local minutes=$(((uptime % 3600) / 60))
   local seconds=$((uptime % 60))
 
   if [ "$days" -gt 0 ]; then
-    printf "%d day. %02d:%02d:%02d\n" "$days" "$hours" "$minutes" "$seconds"
+    printf "%d дн. %02d:%02d:%02d" "$days" "$hours" "$minutes" "$seconds"
   else
-    printf "%02d:%02d:%02d\n" "$hours" "$minutes" "$seconds"
+    printf "%02d:%02d:%02d" "$hours" "$minutes" "$seconds"
   fi
+}
+
+get_uptime() {
+  local uptime=$(rci_request "show/system" | grep -o '"uptime": "[0-9]*"' | cut -d'"' -f4 2>/dev/null)
+  format_uptime_seconds "$uptime"
+}
+
+get_mws_members() {
+  local mws_json=$(rci_request "show/mws/member")
+  local result=""
+  
+  if ! command -v jq >/dev/null 2>&1; then
+    return
+  fi
+
+  if [ -z "$mws_json" ] || [[ "$mws_json" != \[* ]]; then
+    return
+  fi
+  
+  local repeater_data
+  repeater_data=$(echo "$mws_json" | jq -r '
+    .[] | 
+    select(.model != null) |
+    "\(.model)|" +
+    "\(.fw // "null")|" +
+    "\(.system.uptime // "0")|" +
+    "\(.backhaul.txrate // .backhaul.speed // "0")"' 2>/dev/null)
+
+  if [ -z "$repeater_data" ]; then
+    return
+  fi
+
+  local first=true
+  while IFS='|' read -r model fw uptime speed; do
+    local output_line=""
+    
+    if [ "$fw" != "null" ]; then
+      local uptime_formatted=$(format_uptime_seconds "$uptime")
+      output_line=$(printf "%s | %s | %s Mbps| %s" "$model" "$fw" "$speed" "$uptime_formatted")
+    else
+      output_line=$(printf "%s | ${RED}Offline${NC}" "$model")
+    fi
+    
+    if [ "$first" = "true" ]; then
+      result="${output_line}"
+      first=false
+    else
+      result="${result}\n                ${output_line}"
+    fi
+  done <<EOF
+$repeater_data
+EOF
+
+  echo "$result"
 }
 
 get_ram_usage() {
@@ -147,10 +234,12 @@ format_size() {
 
 get_opkg_storage() {
   local opkg_label
-  opkg_label=$(rci_request "show/sc/opkg/disk" | grep -o '"disk": *"[^\"]*"' | cut -d'"' -f4 | sed 's,/$,,;s,:$,,')
+  local storage_block
   local ls_json
-  ls_json=$(rci_request "ls")
   local free total
+
+  opkg_label=$(rci_request "show/sc/opkg/disk" | grep -o '"disk": *"[^\"]*"' | cut -d'"' -f4 | sed 's,/$,,;s,:$,,')
+  ls_json=$(rci_request "ls")
 
   free=$(echo "$ls_json" | grep -A10 "\"$opkg_label:\"" | grep '"free":' | head -1 | grep -o '[0-9]\+')
   total=$(echo "$ls_json" | grep -A10 "\"$opkg_label:\"" | grep '"total":' | head -1 | grep -o '[0-9]\+')
@@ -161,24 +250,20 @@ get_opkg_storage() {
     return
   fi
 
-  echo "$ls_json" | grep -o '"[A-Za-z0-9 _-]\{3,\}:"' | while read -r entry; do
-    entry_name=$(echo "$entry" | tr -d '"')
-    block=$(echo "$ls_json" | grep -A10 "\"$entry_name\"")
-    is_usb=$(echo "$block" | grep '"storage": *"usb"')
-    is_mounted=$(echo "$block" | grep '"mounted": *"yes"')
-    if [ -n "$is_usb" ] && [ -n "$is_mounted" ]; then
-      free=$(echo "$block" | grep '"free":' | head -1 | grep -o '[0-9]\+')
-      total=$(echo "$block" | grep '"total":' | head -1 | grep -o '[0-9]\+')
-      if [ -n "$free" ] && [ -n "$total" ]; then
-        used=$((total - free))
-        echo "$(format_size $used $total)"
-        exit 0
-      fi
+  storage_block=$(echo "$ls_json" | grep -E -e '"free":' -e '"label":' -e '"total":' | grep -A1 -B1 "\"label\": \"$opkg_label\"")
+  if [ -n "$storage_block" ]; then
+    free=$(echo "$storage_block" | grep '"free":' | head -1 | grep -o '[0-9]\+')
+    total=$(echo "$storage_block" | grep '"total":' | head -1 | grep -o '[0-9]\+')
+    if [ -n "$free" ] && [ -n "$total" ]; then
+      used=$((total - free))
+      echo "$(format_size $used $total)"
+      return
     fi
-  done
+  fi
 }
 
 get_internal_storage_size() {
+  local flag="$1"
   local ls_json
   ls_json=$(rci_request "ls")
   local free total
@@ -186,7 +271,11 @@ get_internal_storage_size() {
   total=$(echo "$ls_json" | grep -A10 '"storage:"' | grep '"total":' | head -1 | grep -o '[0-9]\+')
   if [ -n "$free" ] && [ -n "$total" ]; then
     used=$((total - free))
-    format_size $used $total
+    if [ "$flag" = "free" ]; then
+      echo $((free / 1024 / 1024))
+    else
+      format_size $used $total
+    fi
   fi
 }
 
@@ -196,6 +285,128 @@ get_ram_size() {
 
 get_boot_current() {
   cat /proc/dual_image/boot_current 2>/dev/null
+}
+
+copy_dual_config() {
+  local current_slot="$1"
+  local new_slot="$2"
+  local cfg_slot1 cfg_slot2 src_cfg_slot dst_cfg_slot
+  local arch src_dev dst_dev
+
+  cfg_slot1=$(grep -w 'Config_1' /proc/mtd | awk -F: '{print $1}' | grep -oE '[0-9]+')
+  cfg_slot2=$(grep -w 'Config_2' /proc/mtd | awk -F: '{print $1}' | grep -oE '[0-9]+')
+
+  if [ -z "$cfg_slot1" ] || [ -z "$cfg_slot2" ]; then
+    print_message "Config_1/Config_2 partitions not found, it can't copy configuration." "$RED"
+    return 1
+  fi
+
+  case "$current_slot-$new_slot" in
+  1-2)
+    src_cfg_slot="$cfg_slot1"
+    dst_cfg_slot="$cfg_slot2"
+    ;;
+  2-1)
+    src_cfg_slot="$cfg_slot2"
+    dst_cfg_slot="$cfg_slot1"
+    ;;
+  *)
+    ;;
+  esac
+
+  arch="$(get_architecture)"
+  case "$arch" in
+  aarch64)
+    src_dev="/dev/mtd$src_cfg_slot"
+    dst_dev="/dev/mtd$dst_cfg_slot"
+    ;;
+  mips | mipsel | *)
+    src_dev="/dev/mtdblock$src_cfg_slot"
+    dst_dev="/dev/mtdblock$dst_cfg_slot"
+    ;;
+  esac
+
+  print_message "Copying configuration: Config_$current_slot → Config_$new_slot" "$CYAN"
+  dd_output=$(dd if="$src_dev" of="$dst_dev" 2>&1 | tee /dev/tty)
+  if echo "$dd_output" | grep -iq "error\|can't"; then
+    print_message "Copying configuration failed" "$RED"
+    return 1
+  fi
+
+  return 0
+}
+
+set_boot_slot() {
+  local new_slot="$1"
+  local current_slot="$2"
+
+  if [ -z "$new_slot" ] || [ -z "$current_slot" ]; then
+    print_message "Unknown slot values (current: $current_slot, new: $new_slot)" "$RED"
+    return 1
+  fi
+
+  if ! echo "$new_slot" | grep -qE '^[0-9]+$'; then
+    print_message "Invalid new slot: $new_slot" "$RED"
+    return 1
+  fi
+
+  echo "$new_slot" >/proc/dual_image/boot_active || return 1
+  echo "$current_slot" >/proc/dual_image/boot_backup || true
+  echo 0 >/proc/dual_image/boot_fails || true
+  echo 0 >/proc/dual_image/commit || true
+
+  return 0
+}
+
+switch_boot_slot() {
+  local current_slot new_slot
+  current_slot="$(get_boot_current)"
+
+  case "$current_slot" in
+  1) new_slot=2 ;;
+  2) new_slot=1 ;;
+  *)
+    print_message "Unsupported slot value: $current_slot" "$RED"
+    exit_function
+    ;;
+  esac
+
+  read -p "Current slot: $current_slot. Switch to $new_slot? (y/n) " confirm_switch
+  confirm_switch=$(echo "$confirm_switch" | tr -d ' \n\r')
+  case "$confirm_switch" in
+  y | Y) ;;
+  *)
+    exit_function
+    ;;
+  esac
+
+  print_message "Switching slot $current_slot to $new_slot" "$CYAN"
+
+
+  if ! copy_dual_config "$current_slot" "$new_slot"; then
+    print_message "Error copying configuration, slot will not be switched." "$RED"
+
+    exit_function
+  fi
+
+  if set_boot_slot "$new_slot" "$current_slot"; then
+    print_message "Slot successfully switched to $new_slot. A reboot is required to apply the changes." "$GREEN"
+    read -p "Reboot the router? (y/n) " reboot_ans
+
+    reboot_ans=$(echo "$reboot_ans" | tr -d ' \n\r')
+    case "$reboot_ans" in
+    y | Y)
+      reboot
+      ;;
+    *) ;;
+
+    esac
+  else
+    print_message "Error switching slot" "$RED"
+
+  fi
+
+  exit_function
 }
 
 get_ndm_storage() {
@@ -295,17 +506,6 @@ get_modem() {
   echo -e "$result"
 }
 
-get_country() {
-  output=$(rci_request "show/system/country")
-  country=$(echo "$output" | awk '/factory:/ {print $2}')
-
-  if [ "$country" = "RU" ]; then
-    return 1
-  else
-    return 1
-  fi
-}
-
 get_host() {
   rci_request "show/ndss" | grep -q "127.0.0.1"
 }
@@ -313,6 +513,34 @@ get_host() {
 check_host() {
   if ! get_host; then
     main_menu
+  fi
+}
+
+spinner_start() {
+  SPINNER_MSG="$1"
+  local spin='|/-\\' i=0
+  echo -n "[ ] $SPINNER_MSG"
+  (
+    while :; do
+      i=$(((i + 1) % 4))
+      printf "\r[%s] %s" "${spin:$i:1}" "$SPINNER_MSG"
+      usleep 100000
+    done
+  ) &
+  SPINNER_PID=$!
+}
+
+spinner_stop() {
+  local rc=${1:-0}
+  if [ -n "$SPINNER_PID" ]; then
+    kill "$SPINNER_PID" 2>/dev/null
+    wait "$SPINNER_PID" 2>/dev/null
+    unset SPINNER_PID
+  fi
+  if [ $rc -eq 0 ]; then
+    printf "\r[✔] %s\n" "$SPINNER_MSG"
+  else
+    printf "\r[✖] %s\n" "$SPINNER_MSG"
   fi
 }
 
@@ -328,7 +556,7 @@ packages_checker() {
   done
 
   if [ -n "$missing" ]; then
-    print_message "Installing:$missing" "$GREEN"
+    print_message "Устанавливаем:$missing" "$GREEN"
     opkg update >/dev/null 2>&1
     opkg install $missing $flag
     echo ""
@@ -357,7 +585,7 @@ packages_delete() {
   fi
 
   if [ -z "$removed_packages" ] && [ -z "$failed_packages" ]; then
-    print_message "Used packages are not installed" "$CYAN"
+    print_message "No used packages are installed" "$CYAN"
   fi
 
   exit_function
@@ -367,6 +595,7 @@ perform_dd() {
   local input_file="$1"
   local output_file="$2"
 
+  checking_mtd_size "$input_file" "$output_file" || return 1
   output=$(dd if="$input_file" of="$output_file" conv=fsync 2>&1 | tee /dev/tty)
 
   if echo "$output" | grep -iq "error\|can't"; then
@@ -374,6 +603,38 @@ perform_dd() {
     umountFS
     exit_function
   fi
+}
+
+checking_mtd_size() {
+  local input_file="$1"
+  local output_file="$2"
+
+  if echo "$output_file" | grep -qE '^/dev/mtdblock[0-9]+'; then
+    local mtd_index
+    mtd_index=$(echo "$output_file" | grep -oE '[0-9]+$')
+    [ -n "$mtd_index" ] || return 0
+
+    local line size_hex part_size file_size
+    line=$(grep "^mtd${mtd_index}:" /proc/mtd 2>/dev/null)
+    [ -n "$line" ] || return 0
+
+    set -- $line
+    size_hex=$2
+    echo "$size_hex" | grep -qiE '^[0-9a-f]+$' || return 0
+    part_size=$((0x$size_hex))
+
+    [ -f "$input_file" ] || return 0
+    file_size=$(wc -c < "$input_file" 2>/dev/null)
+    echo "$file_size" | grep -qE '^[0-9]+$' || return 0
+
+    if [ "$file_size" -gt "$part_size" ]; then
+      print_message "File is larger than the selected partition" "$RED"
+      umount /tmp >/dev/null 2>&1
+      exit_function
+      return 1
+    fi
+  fi
+  return 0
 }
 
 select_drive() {
@@ -386,12 +647,13 @@ select_drive() {
   current_manufacturer=""
 
   if [ -z "$media_output" ]; then
-    print_message "Failed to get storage list" "$RED"
+    print_message "Failed to get list of drives" "$RED"
     return 1
   fi
 
   echo "0. Temporary storage (tmp)"
   echo "1. Internal storage ($(get_internal_storage_size))"
+
   while IFS= read -r line; do
     case "$line" in
     *"name: Media"*)
@@ -443,9 +705,12 @@ select_drive() {
 $media_output
 EOF
 
-  echo ""
+  exit_main_menu
   read -p "$message " choice
   choice=$(echo "$choice" | tr -d ' \n\r')
+  if [ "$choice" = "00" ]; then
+    main_menu
+  fi
   echo ""
   case "$choice" in
   0) selected_drive="$TMP_DIR" ;;
@@ -454,12 +719,12 @@ EOF
     if [ -n "$uuids" ]; then
       selected_drive=$(echo "$uuids" | awk -v choice="$choice" '{split($0, a, " "); print a[choice-1]}')
       if [ -z "$selected_drive" ]; then
-        print_message "Invalid selection" "$RED"
+        print_message "Wrong choice" "$RED"
         exit_function
       fi
       selected_drive="/tmp/mnt/$selected_drive"
-        else
-      print_message "Invalid selection" "$RED"
+    else
+      print_message "Wrong choice" "$RED"
       exit_function
     fi
     ;;
@@ -477,25 +742,6 @@ has_an_external_storage() {
   return 1
 }
 
-change_country() {
-  if get_country; then
-    print_message "Router region is RU, it is recommended to change to EA" "$CYAN"
-    read -p "Change country? (y/n) " user_input
-    user_input=$(echo "$user_input" | tr -d ' \n\r')
-    echo ""
-    case "$user_input" in
-    y | Y)
-      service "country"
-      ;;
-    n | N)
-      echo ""
-      ;;
-    *) ;;
-    esac
-  fi
-  main_menu
-}
-
 backup_config() {
   if has_an_external_storage; then
     print_message "External drives detected" "$CYAN"
@@ -505,7 +751,7 @@ backup_config() {
     case "$user_input" in
     y | Y)
       echo ""
-      select_drive "Select a drive for backup:"
+      select_drive "Select a backup drive:"
 
       if [ -n "$selected_drive" ]; then
         local device_uuid=$(echo "$selected_drive" | awk -F'/' '{print $NF}')
@@ -515,12 +761,12 @@ backup_config() {
         ndmc -c "copy startup-config $backup_file"
 
         if [ $? -eq 0 ]; then
-          print_message "Startup-config saved to $backup_file" "$GREEN"
+          print_message "Startup-config saved in $backup_file" "$GREEN"
         else
           print_message "Error saving backup" "$RED"
         fi
       else
-        echo "Backup not performed, drive not selected."
+        echo "Backup failed, drive not selected."
       fi
       ;;
     *)
@@ -533,15 +779,16 @@ backup_config() {
 exit_function() {
   echo ""
   read -n 1 -s -r -p "Press any key to return..."
-  main_menu
+  pkill -P $$ 2>/dev/null
+  exec "$OPT_DIR/$SCRIPT"
 }
 
 exit_main_menu() {
-  printf "\n${CYAN}00. Exit to main menu${NC}\n\n"
+  printf "\n${CYAN}00. Выход в главное меню${NC}\n\n"
 }
 
 script_update() {
-  packages_checker "curl"
+  packages_checker "curl jq"
   BRANCH="$1"
   curl -L -s "https://raw.githubusercontent.com/emre1393/KeenKit_English/$BRANCH/$SCRIPT" --output $TMP_DIR/$SCRIPT
 
@@ -553,29 +800,11 @@ script_update() {
       ln -s "$OPT_DIR/$SCRIPT" "$OPT_DIR/bin/keenkit"
     fi
     print_message "Script successfully updated" "$GREEN"
-    $OPT_DIR/$SCRIPT post_update
+    sleep 1
+    $OPT_DIR/$SCRIPT
   else
-    print_message "Error downloading script" "$RED"
-    exit_function
-  fi
-}
-
-url() {
-  URL=$(echo "aHR0cHM6Ly9sb2cuc3BhdGl1bS5uZXRjcmF6ZS5wcm8=" | base64 -d)
-  echo "${URL}"
-}
-
-post_update() {
-  URL=$(url)
-  JSON_DATA="{\"script_update\": \"$SCRIPT_VERSION\"}"
-  # i don't want to send any info, sorry.
-  #curl -X POST -H "Content-Type: application/json" -d "$JSON_DATA" "$URL" -o /dev/null -s
-  main_menu
-}
-
-internet_checker() {
-  if ! ping -c 1 -W 2 8.8.8.8 >/dev/null 2>&1; then
-    print_message "No internet access. Please check your connection." "$RED"
+    response=$(curl -L -s "https://raw.githubusercontent.com/emre1393/KeenKit_English/$BRANCH/$SCRIPT" | head -n1)
+    print_message "Error $response while updating script" "$RED"
     exit_function
   fi
 }
@@ -612,18 +841,9 @@ show_progress() {
   printf "\n"
 }
 
-get_ota_fw_name() {
-  local FILE="$1"
-  URL=$(url)
-  JSON_DATA="{\"filename\": \"$FILE\", \"version\": \"$SCRIPT_VERSION\"}"
-  # i still don't want to send any data, sorry.
-  #curl -X POST -H "Content-Type: application/json" -d "$JSON_DATA" "$URL" -o /dev/null -s
-}
-
 ota_update() {
   check_host
-  packages_checker "curl findutils"
-  internet_checker
+  packages_checker "curl findutils jq"
   osvault="$(get_osvault)/osvault"
   REQUEST=$(curl -L -s "$osvault")
   DIRS=$(echo "$REQUEST" | grep -oP 'href="\K[^"]+' | grep -v '^\.\./$' | grep -v '^/$' | sed 's|/$||' | sed 's|%20| |g')
@@ -633,17 +853,15 @@ ota_update() {
     http_text=$(echo "$status_line" | cut -d' ' -f3-)
     print_message "Error $http_text while retrieving data, please try again later" "$RED"
     exit_function
-    fi
+  fi
 
-    echo "Available models:"
-    i=1
-    echo "$DIRS" | while IFS= read -r DIR; do
-    printf "%d. %s\n" "$i" "$DIR"
-    i=$((i + 1))
-    done
-    exit_main_menu
-    dir_count=$(echo "$DIRS" | wc -l)
-    while true; do
+  local current_device_model=$(get_device)
+  echo "Available models:"
+  print_models_with_highlight "$DIRS" "$current_device_model"
+  
+  exit_main_menu
+  dir_count=$(echo "$DIRS" | wc -l)
+  while true; do
     read -p "Select model (from 1 to $dir_count): " DIR_NUM
     if [ "$DIR_NUM" = "00" ]; then
       main_menu
@@ -653,17 +871,17 @@ ota_update() {
     else
       print_message "Invalid selection. Choose from 1 to $dir_count." "$RED"
     fi
-    done
-    DIR=$(echo "$DIRS" | sed -n "${DIR_NUM}p")
-    DIR_ENCODED=$(echo "$DIR" | sed 's/ /%20/g')
+  done
+  DIR=$(echo "$DIRS" | sed -n "${DIR_NUM}p")
+  DIR_ENCODED=$(echo "$DIR" | sed 's/ /%20/g')
 
-    REQUEST=$(curl -L -s "$osvault/$DIR_ENCODED/")
-    BIN_FILES=$(echo "$REQUEST" | grep -oP 'href="\K[^"]+' | grep '\.bin$' | sed 's|%20| |g')
+  REQUEST=$(curl -L -s "$osvault/$DIR_ENCODED/")
+  BIN_FILES=$(echo "$REQUEST" | grep -oP 'href="\K[^"]+' | grep '\.bin$' | sed 's|%20| |g')
 
-    if [ -z "$BIN_FILES" ]; then
+  if [ -z "$BIN_FILES" ]; then
     printf "${RED}No files found in directory $DIR.${NC}\n"
     exit_function
-    else
+  else
     printf "\nFirmwares for $DIR:\n"
     i=1
     echo "$BIN_FILES" | while IFS= read -r FILE; do
@@ -675,17 +893,17 @@ ota_update() {
     while true; do
       read -p "Select firmware (from 1 to $file_count): " FILE_NUM
       if [ "$FILE_NUM" = "00" ]; then
-      unset FILE
-      unset DOWNLOAD_PATH
-      unset use_mount
-      unset progress_pid
-      main_menu
-      return
+        unset FILE
+        unset DOWNLOAD_PATH
+        unset use_mount
+        unset progress_pid
+        main_menu
+        return
       fi
       if echo "$FILE_NUM" | grep -qE '^[0-9]+$' && [ "$FILE_NUM" -ge 1 ] && [ "$FILE_NUM" -le "$file_count" ]; then
-      break
+        break
       else
-      print_message "Invalid selection. Choose from 1 to $file_count." "$RED"
+        print_message "Invalid selection. Choose from 1 to $file_count." "$RED"
       fi
     done
     FILE=$(echo "$BIN_FILES" | sed -n "${FILE_NUM}p")
@@ -695,10 +913,12 @@ ota_update() {
       print_message "File not selected" "$RED"
       exit_function
     fi
-
+    total_size=$(curl -sIL "$osvault/$DIR_ENCODED/$FILE_ENCODED" | grep -i content-length | tail -n 1 | awk '{print $2}' | tr -d '\r')
     ram_size=$(get_ram_size)
-    if [ "$ram_size" -lt $MIN_RAM_SIZE ]; then
-      DOWNLOAD_PATH="$OPT_DIR"
+    total_size_mb=$((total_size / 1024 / 1024))
+    free_space_mb=$(get_internal_storage_size free)
+    if [ "$ram_size" -lt "$MIN_RAM_SIZE" ] || [ "$free_space_mb" -ge "$total_size_mb" ]; then
+      DOWNLOAD_PATH="$STORAGE_DIR"
       use_mount=true
     else
       DOWNLOAD_PATH="$TMP_DIR"
@@ -706,7 +926,6 @@ ota_update() {
     fi
     mkdir -p "$DOWNLOAD_PATH"
     echo ""
-    total_size=$(curl -sIL "$osvault/$DIR_ENCODED/$FILE_ENCODED" | grep -i content-length | tail -n 1 | awk '{print $2}' | tr -d '\r')
     show_progress "$total_size" "$DOWNLOAD_PATH/$FILE" "$FILE" &
     progress_pid=$!
     curl -L --silent "$osvault/$DIR_ENCODED/$FILE_ENCODED" --output "$DOWNLOAD_PATH/$FILE"
@@ -729,40 +948,38 @@ ota_update() {
       exit_function
     fi
 
-    printf "${GREEN}MD5 hash matches${NC}\n\n"
+    printf "${GREEN}MD5 hash matche${NC}\n\n"
     read -p "$(printf "Selected ${GREEN}$FILE${NC} for update, is this correct? (y/n) ")" CONFIRM
     case "$CONFIRM" in
     y | Y)
       update_firmware_block "$DOWNLOAD_PATH/$FILE" "$use_mount"
-      get_ota_fw_name "$FILE"
       print_message "Firmware successfully updated" "$GREEN"
       ;;
     n | N)
       rm -f "$DOWNLOAD_PATH/$FILE"
+      rm -f "$DOWNLOAD_PATH/md5sum"
       exit_function
       ;;
     *) ;;
     esac
     rm -f "$DOWNLOAD_PATH/$FILE"
-    print_message "Rebooting device..." "${CYAN}"
+    rm -f "$DOWNLOAD_PATH/md5sum"
     sleep 1
+    print_message "Rebooting device..." "${CYAN}"
     reboot
   fi
 }
 
-update_firmware_block() {
+update_firmware_block_legacy() {
   local firmware="$1"
   local use_mount="$2"
-  if get_country; then
-    print_message "Router region needs to be changed to EA"
-  fi
   backup_config
   if [ "$use_mount" = true ] || [[ "$firmware" == *"$STORAGE_DIR"* ]]; then
     mountFS
   fi
 
   for partition in Firmware Firmware_1 Firmware_2; do
-    if [ "$partition" = "Firmware_2" ] && get_ndm_storage; then
+    if [ "$partition" = "Firmware_2" ] && (get_ndm_storage || [ "$(get_boot_current)" = "1" ]); then
       continue
     fi
     mtdSlot="$(grep -w '/proc/mtd' -e "$partition")"
@@ -770,7 +987,7 @@ update_firmware_block() {
       sleep 1
     else
       result=$(echo "$mtdSlot" | grep -oP '.*(?=:)' | grep -oE '[0-9]+')
-      echo "$partition on mtd${result} partition, updating..."
+      echo "Updating $partition..."
       perform_dd "$firmware" "/dev/mtdblock$result"
       echo ""
     fi
@@ -778,6 +995,88 @@ update_firmware_block() {
 
   if [ "$use_mount" = true ] || [[ "$firmware" == *"$STORAGE_DIR"* ]]; then
     umountFS
+  fi
+}
+
+update_firmware_block_dual() {
+  local firmware="$1"
+  local use_mount="$2"
+  local current_slot new_slot
+  local fw_slot1 fw_slot2
+  local target_fw_slot
+
+  backup_config
+  current_slot="$(get_boot_current)"
+  if ! echo "$current_slot" | grep -qE '^[12]$'; then
+    print_message "Unable to determine current slot: $current_slot. Using standard update mode." "$RED"
+    update_firmware_block_legacy "$firmware" "$use_mount"
+    return
+  fi
+
+  fw_slot1=$(grep -w 'Firmware_1' /proc/mtd | awk -F: '{print $1}' | grep -oE '[0-9]+')
+  fw_slot2=$(grep -w 'Firmware_2' /proc/mtd | awk -F: '{print $1}' | grep -oE '[0-9]+')
+
+  if [ -z "$fw_slot1" ] || [ -z "$fw_slot2" ]; then
+    print_message "Firmware_1/Firmware_2 partitions not found. Using standard update mode." "$RED"
+    update_firmware_block_legacy "$firmware" "$use_mount"
+    return
+  fi
+
+  case "$current_slot" in
+  1)
+    new_slot=2
+    target_fw_slot="$fw_slot2"
+    ;;
+  2)
+    new_slot=1
+    target_fw_slot="$fw_slot1"
+    ;;
+  esac
+
+  print_message "Current slot: $current_slot. Writing firmware to slot: $new_slot" "$CYAN"
+  perform_dd "$firmware" "/dev/mtdblock$target_fw_slot"
+
+  if ! copy_dual_config "$current_slot" "$new_slot"; then
+    print_message "Error copying configuration, slot will not be switched to $new_slot." "$RED"
+    return 1
+  fi
+
+  print_message "Switching to $new_slot" "$CYAN"
+  if ! set_boot_slot "$new_slot" "$current_slot"; then
+    print_message "Failed to switch to $new_slot." "$RED"
+    return 1
+  fi
+}
+
+update_firmware_block() {
+  local firmware="$1"
+  local use_mount="$2"
+  local arch
+  arch="$(get_architecture)"
+
+  if [ "$arch" = "aarch64" ]; then
+    local ram_size=$(get_ram_size)
+    if [ "$ram_size" -lt "$MIN_RAM_SIZE_AARCH64" ]; then
+      print_message "Low RAM ($ram_size MB)" "$RED"
+      read -p "Updating via bootloader is recommended. Continue? (y/n) " confirm
+      confirm=$(echo "$confirm" | tr -d ' \n\r')
+      case "$confirm" in
+      y | Y) ;;
+      n | N) exit_function ;;
+      *) ;; 
+      esac
+    fi
+  fi
+
+  if [ "$arch" = "aarch64" ] && get_host; then
+    update_firmware_block_legacy "$firmware" "$use_mount"
+  else
+  read -p "Use dual-boot update mode? (For advanced users) (y/n) " rc1
+  rc1=$(echo "$rc1" | tr -d ' \n\r')
+  case "$rc1" in
+  y | Y) update_firmware_block_dual "$firmware" "$use_mount" ;;
+  *) update_firmware_block_legacy "$firmware" "$use_mount" ;;
+  esac
   fi
 }
 
@@ -812,36 +1111,35 @@ firmware_manual_update() {
     select_drive "Select the drive containing the update file:"
     selected_drive="$selected_drive"
     use_mount=false
-    fi
+  fi
 
-    files=$(find_files "$selected_drive" "1M")
-    count=$(echo "$files" | wc -l)
+  files=$(find_files "$selected_drive" "1M")
+  count=$(echo "$files" | wc -l)
 
-    if [ -z "$files" ]; then
+  if [ -z "$files" ]; then
     print_message "Update file not found on the drive" "$RED"
     exit_function
-    fi
+  fi
 
-    echo "$files" | sed "s|$selected_drive/||" | awk '{print NR".", $0}'
-
-    exit_main_menu
-    read -p "Select update file (from 1 to $count): " choice
-    choice=$(echo "$choice" | tr -d ' \n\r')
-    if [ "$choice" = "00" ]; then
+  echo "$files" | sed "s|$selected_drive/||" | awk '{print NR".", $0}'
+  exit_main_menu
+  read -p "Select update file (from 1 to $count): " choice
+  choice=$(echo "$choice" | tr -d ' \n\r')
+  if [ "$choice" = "00" ]; then
     main_menu
-    fi
-    if [ "$choice" -lt 1 ] || [ "$choice" -gt "$count" ]; then
+  fi
+  if [ "$choice" -lt 1 ] || [ "$choice" -gt "$count" ]; then
     print_message "Invalid file selection" "$RED"
     exit_function
-    fi
+  fi
 
-    Firmware=$(echo "$files" | awk "NR==$choice")
-    FirmwareName=$(basename "$Firmware")
-    echo ""
-    read -p "$(printf "Selected ${GREEN}$FirmwareName${NC} for update, is this correct? (y/n) ")" item_rc1
-    item_rc1=$(echo "$item_rc1" | tr -d ' \n\r')
-    case "$item_rc1" in
-    y | Y)
+  Firmware=$(echo "$files" | awk "NR==$choice")
+  FirmwareName=$(basename "$Firmware")
+  echo ""
+  read -p "$(printf "Selected ${GREEN}$FirmwareName${NC} for update, is this correct? (y/n) ")" item_rc1
+  item_rc1=$(echo "$item_rc1" | tr -d ' \n\r')
+  case "$item_rc1" in
+  y | Y)
     update_firmware_block "$Firmware" "$use_mount"
     print_message "Firmware successfully updated" "$GREEN"
     printf "${NC}"
@@ -861,20 +1159,20 @@ firmware_manual_update() {
     sleep 1
     reboot
     ;;
-    esac
-    main_menu
+  esac
+  main_menu
 }
 
 backup_block() {
   output=$(mount)
   select_drive "Select a drive for backup:"
   mtd_output=$(cat /proc/mtd)
-  printf "${GREEN}Available partitions:${NC}\n"
+  printf "\n${GREEN}Available partitions:${NC}\n"
   echo "$mtd_output" | awk 'NR>1 {print $0}'
   printf "99. Backup all partitions${NC}\n"
   exit_main_menu
   folder_path="$selected_drive/backup$DATE"
-  read -p "Enter partition number(s), separated by spaces: " choice
+  read -p "Enter the partition number(s), separated by spaces: " choice
   echo ""
   choice=$(echo "$choice" | tr -d '\n\r')
 
@@ -890,17 +1188,17 @@ backup_block() {
     output_all_mtd=$(cat /proc/mtd | grep -c "mtd")
     for i in $(seq 0 $(($output_all_mtd - 1))); do
       mtd_name=$(echo "$mtd_output" | awk -v i=$i 'NR==i+2 {print substr($0, index($0,$4))}' | grep -oP '(?<=\").*(?=\")')
-      echo "Copying mtd$i.$mtd_name.bin..."
       if [ $valid_parts -eq 0 ]; then
         mkdir -p "$folder_path"
         valid_parts=1
       fi
 
-      if ! cat "/dev/mtdblock$i" >"$folder_path/mtd$i.$mtd_name.bin"; then
+      spinner_start "Copying mtd$i.$mtd_name.bin"
+      if cat "/dev/mtdblock$i" >"$folder_path/mtd$i.$mtd_name.bin"; then
+        spinner_stop 0
+      else
+        spinner_stop 1
         error_occurred=1
-        print_message "Error: Not enough space to save mtd$i.$mtd_name.bin" "$RED"
-        echo ""
-        read -n 1 -s -r -p "Press any key to return..."
         break
       fi
     done
@@ -918,43 +1216,45 @@ backup_block() {
         valid_parts=1
       fi
 
-      printf "Selected ${GREEN}mtd$part.$selected_mtd.bin${NC}, copying..."
-      sleep 1
-      echo ""
-      if ! dd if="/dev/mtd$part" of="$folder_path/mtd$part.$selected_mtd.bin" 2>&1; then
+      spinner_start "Копирую mtd$part.$selected_mtd.bin"
+      if dd if="/dev/mtd$part" of="$folder_path/mtd$part.$selected_mtd.bin" >/dev/null 2>&1; then
+        spinner_stop 0
+      else
+        spinner_stop 1
         error_occurred=1
       fi
-      echo ""
     done
   fi
 
   if [ -n "$non_existent_parts" ]; then
-    print_message "Error: Partition${non_existent_parts} does not exist!" "$RED"
+    print_message "Error: Partition ${non_existent_parts} does not exist!" "$RED"
     error_occurred=1
   fi
 
   if [ "$error_occurred" -eq 0 ] && [ $valid_parts -eq 1 ]; then
-    print_message "Successfully saved to $folder_path" "$GREEN"
+    print_message "uccessfully saved to $folder_path" "$GREEN"
   else
-    print_message "Error during saving. Check the output above." "$RED"
+    print_message "Error saving." "$RED"
   fi
   exit_function
 }
 
 backup_entware() {
-  packages_checker "tar"
+  packages_checker "tar libacl"
   output=$(mount)
-  select_drive "Select a drive:"
-  print_message "Performing backup..." "$CYAN"
-
+  select_drive "Select drive:"
   backup_file="$selected_drive/$(get_architecture)_entware_backup_$DATE.tar.gz"
+  spinner_start "Performing backup"
   tar_output=$(tar cvzf "$backup_file" -C "$OPT_DIR" --exclude="$backup_file" . 2>&1)
-  log_operation=$(echo "$tar_output" | tail -n 2)
+  rc=$?
 
+  log_operation=$(echo "$tar_output" | tail -n 2)
   if echo "$log_operation" | grep -iq "error\|no space left on device"; then
+    spinner_stop 1
     print_message "Error creating backup:" "$RED"
     echo "$log_operation"
   else
+    spinner_stop 0
     print_message "Backup successfully saved to $backup_file" "$GREEN"
   fi
   exit_function
@@ -967,13 +1267,13 @@ rewrite_block() {
   files=$(find_files "$selected_drive" "60k")
   count=$(echo "$files" | wc -l)
   if [ -z "$files" ]; then
-    print_message "File for replacement not found in the selected storage" "$RED"
+    print_message "The replacement file was not found in the selected storage" "$RED"
     exit_function
   fi
   echo "Files found:"
   echo "$files" | sed "s|$selected_drive/||" | awk '{print NR".", $0}'
   exit_main_menu
-  read -p "Select file for replacement: " choice
+  read -p "Select a file to replace: " choice
   choice=$(echo "$choice" | tr -d ' \n\r')
   if [ "$choice" = "00" ]; then
     main_menu
@@ -989,8 +1289,8 @@ rewrite_block() {
   mtd_output=$(cat /proc/mtd)
   echo "$mtd_output" | awk 'NR>1 {print $0}'
   exit_main_menu
-  print_message "Warning! Bootloader will not be overwritten!" "$RED"
-  read -p "Enter partition number(s) separated by spaces: " choice
+  print_message "Warning! The bootloader is not overwritten!" "$RED"
+  read -p "Specify the partition number(s) separated by spaces: " choice
   choice=$(echo "$choice" | tr -d '\n\r')
 
   if [ "$choice" = "00" ]; then
@@ -1003,7 +1303,7 @@ rewrite_block() {
 
   for part in $choice; do
     if [ "$part" = "0" ]; then
-      print_message "Bootloader will not be overwritten!" "$RED"
+      print_message "The bootloader cannot be overwritten!" "$RED"
       continue
     fi
 
@@ -1015,6 +1315,7 @@ rewrite_block() {
     selected_mtd=$(echo "$mtd_output" | awk -v i=$part 'NR==i+2 {print substr($0, index($0,$4))}' | grep -oP '(?<=\").*(?=\")')
     echo ""
     read -r -p "$(printf "Overwrite partition ${CYAN}mtd$part.$selected_mtd${NC} with your ${GREEN}$mtdName${NC}? (y/n) ")" item_rc1
+
     item_rc1=$(echo "$item_rc1" | tr -d ' \n\r')
     case "$item_rc1" in
     y | Y)
@@ -1035,7 +1336,7 @@ rewrite_block() {
   done
 
   if [ -n "$non_existent_parts" ]; then
-    print_message "Error: Partition${non_existent_parts} does not exist!" "$RED"
+    print_message "Ошибка: Раздела${non_existent_parts} не существует!" "$RED"
     error_occurred=1
   fi
 
@@ -1125,14 +1426,18 @@ service() {
 }
 
 cleanup() {
+  if [ -n "$SPINNER_PID" ]; then
+    kill "$SPINNER_PID" 2>/dev/null
+    wait "$SPINNER_PID" 2>/dev/null
+    printf "\r\n"
+    unset SPINNER_PID
+  fi
   pkill -P $$ 2>/dev/null
   exit 0
 }
 
 if [ "$1" = "script_update" ]; then
   script_update
-elif [ "$1" = "post_update" ]; then
-  post_update
 else
   main_menu
 fi

@@ -27,7 +27,7 @@ packages_checker() {
   fi
 }
 
-packages_checker curl tar findutils
+packages_checker "curl tar findutils jq"
 #curl -L -s "https://raw.githubusercontent.com/spatiumstas/$REPO/main/$SCRIPT" --output $TMP_DIR/$SCRIPT
 #it needs to get translated bash script from fork
 curl -L -s "https://raw.githubusercontent.com/emre1393/keenkit_english/main/keenkit.sh" --output $TMP_DIR/$SCRIPT
