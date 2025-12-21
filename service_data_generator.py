@@ -16,7 +16,7 @@ def replace_values(filename, target=None):
         with open(file_path, 'rb') as f:
             data = f.read()
     except FileNotFoundError:
-        print(f'File {file_path} not found. Please check the file path..')
+        print(f'File {file_path} not found. Please check the file path.')
         return
 
     patterns = {
@@ -27,7 +27,6 @@ def replace_values(filename, target=None):
     }
 
     replacements = {}
-
     for name, (pattern, chars) in patterns.items():
         if target and name != target:
             continue
@@ -40,7 +39,11 @@ def replace_values(filename, target=None):
                 original_value = match.group(1)
 
                 if name == 'country':
-                    new_value = b'EA'
+                    if original_value != b'EA':
+                        new_value = b'EA'
+                        data = data[:start] + new_value + data[start + len(original_value):]
+                        print(f'{name} replaced by {new_value.decode("utf-8", errors="ignore")}')
+                    continue
                 elif name not in replacements:
                     if name == 'sernumb':
                         new_value = (original_value[:-4] + generate_random_string(4, chars).encode())
@@ -61,7 +64,6 @@ def replace_values(filename, target=None):
         servicetag_last_two_bytes = replacements['servicetag'][-4:]
         servicetag_suffix = servicetag_last_two_bytes.decode('utf-8', errors='ignore')
     else:
-        # print("Failed to retrieve the last 2 bytes from servicetag. Using 'XXXX' as default.")
         servicetag_suffix = target
 
     base, ext = os.path.splitext(filename)
@@ -70,7 +72,6 @@ def replace_values(filename, target=None):
 
     with open(new_file_path, 'wb') as f:
         f.write(data)
-        # print(f'New data was successfully written to the file {new_file_path}')
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
